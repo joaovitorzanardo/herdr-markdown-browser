@@ -3,9 +3,9 @@
 //   hands it to the system's default app (on: the machine it lives on, null for this one).
 // - { file, on, overlay }: the file's right-click menu, as a popup.
 // - nothing: a panel listing the Markdown files around the focused pane (see list.js).
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView, InputState, Input, v_virtual_list, Scrollbar, VirtualListScrollHandle } from "gpui-base";
-import { props, readTextFile, watchFolder, theme, panes, focused, run, notify, openOverlay, closeOverlay, nextCommand, shared, setShared, home } from "herdr";
+import { props, readTextFile, watchFolder, theme, panes, agents, focused, run, notify, openOverlay, closeOverlay, nextCommand, shared, setShared, home } from "herdr";
 import { openDefault } from "./open.js";
 import { MARKDOWN, location, markdownFiles, join } from "./list.js";
 
@@ -31,6 +31,50 @@ const IGNORES = /(^|[\\/])\.gitignore$/;
 // 12 + 32 per item tall (Preview in new pane, Open in Default app).
 const ROW = 28;
 const MENU = { width: 220, height: 12 + 32 * 2 };
+// The button that appears over a selection in a preview: one item.
+const PICK = { width: 200, height: 12 + 32 };
+// Each tree level's indent.
+const INDENT = 14;
+
+// The files as folders: { dirs: Map(name -> { path, dirs, files }), files: [{ name, rel }] }.
+function buildTree(files) {
+  const root = { path: "", dirs: new Map(), files: [] };
+  for (const rel of files) {
+    const parts = rel.split(/[\\/]/);
+    let node = root;
+    for (const part of parts.slice(0, -1)) {
+      if (!node.dirs.has(part)) node.dirs.set(part, { path: node.path ? `${node.path}/${part}` : part, dirs: new Map(), files: [] });
+      node = node.dirs.get(part);
+    }
+    node.files.push({ name: parts[parts.length - 1], rel });
+  }
+  return root;
+}
+
+// The rows shown, depth first: in each folder its folders, then its files, each by name.
+function treeRows(node, isOpen, depth = 0, out = []) {
+  for (const [name, dir] of [...node.dirs].sort(([a], [b]) => a.localeCompare(b))) {
+    const open = isOpen(dir.path);
+    out.push({ key: `d:${dir.path}`, kind: "dir", name, path: dir.path, depth, open });
+    if (open) treeRows(dir, isOpen, depth + 1, out);
+  }
+  for (const f of [...node.files].sort((a, b) => a.name.localeCompare(b.name)))
+    out.push({ key: `f:${f.rel}`, kind: "file", name: f.name, rel: f.rel, depth });
+  return out;
+}
+
+// The agent a selection goes to: the one in the preview's tab, else in its space; the one
+// that changed last if there are several.
+function targetAgent(tab) {
+  const space = focused()?.space;
+  const latest = (list) => list.reduce((a, b) => (!a || b.seq > a.seq ? b : a), null);
+  return latest(agents().filter((a) => a.tab === tab)) ?? latest(agents().filter((a) => a.space === space));
+}
+
+// A selection as a quote, with the file it came from, for the agent's input.
+function quoted(text, file) {
+  return `Sobre este trecho de \`${file}\`:\n${text.split(/\r?\n/).map((l) => `> ${l}`).join("\n")}\n\n`;
+}
 // The home folder, or one that holds it ("/", "/Users", "C:\").
 function aboveHome(root) {
   const h = home().replace(/[\\/]+$/, ""), r = root.replace(/[\\/]+$/, "");
@@ -57,6 +101,10 @@ export default class MarkdownBrowser extends View {
     this.file = file ?? null;
     this.on = on ?? null;
     this.overlay = overlay ?? null;
+    // The button over a selection: what to quote, and the preview's tab.
+    this.quote = props()?.quote ?? null;
+    this.quoteTab = props()?.tab ?? null;
+    if (this.quote) return;
     // The menu marks its file's row while open, whoever opened it (the list, a Files clone).
     if (this.overlay) return void setShared(MENU_FOR, { file: this.file, on: this.on });
     if (!this.file) return this.initList(cx);
@@ -86,7 +134,7 @@ export default class MarkdownBrowser extends View {
   // has opened since.
   async close() {
     const menu = shared(MENU_FOR);
-    if (this.overlay && menu?.file === this.file && (menu.on ?? null) === this.on) setShared(MENU_FOR, null);
+    if (this.overlay && !this.quote && menu?.file === this.file && (menu.on ?? null) === this.on) setShared(MENU_FOR, null);
   }
 
   // A pane doesn't know its id; the list recorded it for this copy's slot.
@@ -215,6 +263,10 @@ export default class MarkdownBrowser extends View {
     this.at = 0;
     this.typing = false;
     this.matches = [];
+    this.rows = [];
+    // Collapsed folders (paths relative to the root), kept per root.
+    this.closed = new Set();
+    this.closedRoot = null;
     this.scroll = VirtualListScrollHandle.new();
     this.search.on("change", (_e, cx) => { this.query = this.search.value(); this.at = 0; this.scroll.scroll_to_item(0); cx.notify(); });
     this.search.on("submit", (_e, cx) => {
@@ -286,6 +338,7 @@ export default class MarkdownBrowser extends View {
   }
 
   render(cx) {
+    if (this.quote) return this.pickButton();
     if (this.overlay) return this.menu();
     if (this.file) {
       const want = shown(this.slot);
@@ -318,8 +371,55 @@ export default class MarkdownBrowser extends View {
       .child(item("mb-default", `Open in Default app${away}`, !this.on, () => this.open()));
   }
 
+  // The button over a selection: puts the quote in the agent's input, unsent, through the
+  // clipboard (core has no paste without Enter), and gives the clipboard back after.
+  pickButton() {
+    const t = theme();
+    return v_flex().w_full().p(4).bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .child(div().id("mb-quote").h(28).px(10).flex().items_center().rounded(6).truncate().cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => cx.spawn((cx) => this.addToContext(cx)))
+        .child("Adicionar ao contexto"));
+  }
+
+  async addToContext(cx) {
+    const agent = targetAgent(this.quoteTab);
+    if (!agent) {
+      notify({ title: "Nenhum agente", body: "Não há agente nesta aba nem neste espaço.", level: "warning" });
+      return closeOverlay(this.overlay);
+    }
+    const before = cx.read_from_clipboard();
+    cx.write_to_clipboard(quoted(this.quote, this.file));
+    run("agent.focus", { terminal: agent.address });
+    for (let i = 0; i < 40 && focused()?.pane !== agent.pane; i++) await cx.sleep(25);
+    if (focused()?.pane !== agent.pane) {
+      notify({ title: "Não consegui focar o agente", body: "O trecho ficou no clipboard: cole com Ctrl+V.", level: "warning" });
+      return closeOverlay(this.overlay);
+    }
+    run("terminal.paste");
+    // The paste reads the clipboard asynchronously: give it time before restoring.
+    await cx.sleep(500);
+    if (before !== undefined) cx.write_to_clipboard(before);
+    closeOverlay(this.overlay);
+  }
+
+  // A selection settled in the preview: the button by it, replacing an earlier one. A cleared
+  // selection leaves it: a click beside a popup closes it anyway, and closing here could end
+  // the button's own click (it may clear the selection).
+  selected(s) {
+    if (!s?.text?.trim() || !s.position) return;
+    if (this.pick) closeOverlay(this.pick);
+    const text = s.range ? this.source.slice(s.range.start, s.range.end) : s.text;
+    this.pick = openOverlay({
+      mod: "markdown-browser", kind: "popup", ...PICK,
+      at: { x: s.position.x, y: s.position.y + 8 },
+      props: { file: this.textFile, on: this.on, quote: text, tab: focused()?.tab ?? null },
+    });
+  }
+
   pane() {
     const t = theme();
+    if (this.text !== null) this.source = prose(this.text, this.textFile);
     const name = this.file.split(/[\\/]/).pop();
     return v_flex().id("markdown-browser").size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .child(h_flex().h(32).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).text_size(12)
@@ -335,31 +435,67 @@ export default class MarkdownBrowser extends View {
         : this.text === null
           ? div().p(16).text_size(12.5).text_color(t.dim).child("Loading…")
           : div().flex_1().min_h(0).px(20).py(14).text_size(14)
-            .child(TextView.markdown(`md-body-${this.textFile}`, prose(this.text, this.textFile)).scrollable(true).selectable(true).size_full()));
+            .child(TextView.markdown(`md-body-${this.textFile}`, this.source).scrollable(true).selectable(true).size_full()
+              .on_selection_change((s) => this.selected(s))));
+  }
+
+  // Which folders are collapsed, read once per root from localStorage.
+  closedFolders() {
+    if (this.closedRoot !== this.context) {
+      this.closedRoot = this.context;
+      let saved = [];
+      try { saved = JSON.parse(localStorage.getItem(`closed:${this.context}`) ?? "[]"); } catch {}
+      this.closed = new Set(Array.isArray(saved) ? saved : []);
+    }
+    return this.closed;
+  }
+
+  toggleFolder(path) {
+    const closed = this.closedFolders();
+    if (closed.has(path)) closed.delete(path); else closed.add(path);
+    localStorage.setItem(`closed:${this.context}`, JSON.stringify([...closed]));
+  }
+
+  // The row that shows the at-th file in the list.
+  rowOf(at) {
+    const rel = this.matches[at];
+    return Math.max(0, this.rows.findIndex((r) => r.kind === "file" && r.rel === rel));
   }
 
   list() {
     const t = theme();
-    // Every word of the filter, anywhere in the path.
+    // Every word of the filter, anywhere in the path; while filtering, every folder is open.
     const words = this.query.toLowerCase().split(/\s+/).filter(Boolean);
-    const matches = (this.matches = words.length ? this.files.filter((rel) => words.every((w) => rel.toLowerCase().includes(w))) : this.files);
+    const found = words.length ? this.files.filter((rel) => words.every((w) => rel.toLowerCase().includes(w))) : this.files;
+    const closed = this.closedFolders();
+    const rows = (this.rows = treeRows(buildTree(found), (path) => words.length > 0 || !closed.has(path)));
+    // The files shown, in order: what up, down and Enter move through.
+    const matches = (this.matches = rows.filter((r) => r.kind === "file").map((r) => r.rel));
     if (this.at >= matches.length) this.at = Math.max(0, matches.length - 1);
     // The file a click would replace, marked; in hover color, the keyboard's row while the filter
     // has the keyboard, and the row whose menu is open.
     const target = tabPreview(focused()?.tab), current = target && shown(shared(SLOTS)?.[target.pane]);
     const menu = shared(MENU_FOR);
-    const row = (rel, i) => {
-      const cut = Math.max(rel.lastIndexOf("/"), rel.lastIndexOf("\\"));
-      const on = current?.file === join(this.root, rel) && (current.on ?? null) === this.on;
-      const at = (this.typing && i === this.at) || (menu?.file === join(this.root, rel) && (menu.on ?? null) === this.on);
-      return h_flex().h(ROW).px(8).gap(8).items_center().rounded(7).cursor_pointer()
-        .when(on || at, (el) => el.bg(on ? t.selected : t.hover))
+    const keyboardRow = this.typing && matches.length ? this.rowOf(this.at) : -1;
+    const row = (r, i) => {
+      const base = h_flex().h(ROW).pl(8 + r.depth * INDENT).pr(8).gap(6).items_center().rounded(7).cursor_pointer();
+      // The chevron's column, so files line up with the names of folders beside them.
+      const mark = (icon) => div().w(16).flex_none().flex().items_center()
+        .when(icon, (el) => el.child(svg(`mods/markdown-browser/chevron-${icon}.svg`).size(16).text_color(t.muted)));
+      if (r.kind === "dir")
+        return base
+          .child(mark(r.open ? "down" : "right"))
+          .child(div().min_w(0).truncate().text_color(t.muted).child(r.name));
+      const file = join(this.root, r.rel);
+      const on = current?.file === file && (current.on ?? null) === this.on;
+      const at = i === keyboardRow || (menu?.file === file && (menu.on ?? null) === this.on);
+      return base.when(on || at, (el) => el.bg(on ? t.selected : t.hover))
         .hover((s) => s.bg(on ? t.selected : t.hover))
-        .child(div().min_w(0).truncate().when(on, (el) => el.font_semibold()).child(rel.slice(cut + 1)))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(cut < 0 ? "" : rel.slice(0, cut)));
+        .child(mark(null))
+        .child(div().min_w(0).truncate().when(on, (el) => el.font_semibold()).child(r.name));
     };
     const empty = this.listError || (this.loading && !this.files.length ? "Loading…"
-      : !this.cwd ? "No folder" : !this.files.length ? "No Markdown files" : !matches.length ? "No matches" : null);
+      : !this.cwd ? "No folder" : !this.files.length ? "No Markdown files" : !found.length ? "No matches" : null);
     const folder = this.root?.split(/[\\/]/).filter(Boolean).pop() ?? (this.root ? "/" : "");
     return v_flex().id("markdown-browser-list").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background)
       .border_1().border_color(t.border).text_color(t.foreground).text_size(13)
@@ -381,7 +517,7 @@ export default class MarkdownBrowser extends View {
           else if (e.key === "escape" && this.query) { this.search.set_value(""); this.query = ""; this.at = 0; }
           else return;
           cx.stop_propagation();
-          this.scroll.scroll_to_item(this.at);
+          this.scroll.scroll_to_item(this.rowOf(this.at));
           cx.notify();
         })
         .child(Input.new(this.search).flex_1().h_full().text_size(12.5).text_color(t.foreground)))
@@ -389,13 +525,18 @@ export default class MarkdownBrowser extends View {
         ? div().p(14).text_size(12).text_color(t.dim).child(empty)
         // Rows are rebuilt as the list scrolls, so clicks are the list's, by key (the path).
         : div().flex_1().min_h(0).relative().p(6)
-          .child(v_virtual_list("mb-files", matches.length, ROW, (i) => matches[i],
-            (range) => matches.slice(range.start, range.end).map((rel, k) => row(rel, range.start + k)))
+          // Keys: "d:<folder>" toggles it, "f:<file>" previews it.
+          .child(v_virtual_list("mb-files", rows.length, ROW, (i) => rows[i].key,
+            (range) => rows.slice(range.start, range.end).map((r, k) => row(r, range.start + k)))
             .track_scroll(this.scroll).size_full()
-            .on_item_click((rel, cx) => cx.spawn((cx) => this.queuePreview(join(this.root, rel), this.on, cx)))
-            .on_item_secondary_click((rel, _e, cx) => {
+            .on_item_click((key, cx) => {
+              if (key.startsWith("d:")) { this.toggleFolder(key.slice(2)); cx.notify(); return; }
+              cx.spawn((cx) => this.queuePreview(join(this.root, key.slice(2)), this.on, cx));
+            })
+            .on_item_secondary_click((key, _e, cx) => {
+              if (!key.startsWith("f:")) return;
               cx.stop_propagation();
-              openOverlay({ mod: "markdown-browser", kind: "popup", ...MENU, props: { file: join(this.root, rel), on: this.on } });
+              openOverlay({ mod: "markdown-browser", kind: "popup", ...MENU, props: { file: join(this.root, key.slice(2)), on: this.on } });
             }))
           .child(Scrollbar.vertical("mb-files").absolute().inset_0()));
   }
