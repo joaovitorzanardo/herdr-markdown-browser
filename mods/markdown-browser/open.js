@@ -1,13 +1,13 @@
 // Hands a Markdown file to the system's default app for it.
 import { exec, window } from "herdr";
-import { psLiteral } from "./list.js";
+import { psLiteral, windowsHost } from "./list.js";
 
 // Only a Markdown file goes to the default app: not a link named *.md to a program or an app
 // bundle (the default handler would run it). Resolves with { path } (what to open: the
 // checked path itself) or { why }.
 async function check(file) {
   let r;
-  if (window().platform === "windows") {
+  if (windowsHost()) {
     // Not a folder, symlink or junction: the file itself, by its full name.
     r = await exec("powershell", ["-NoProfile", "-Command",
       "& { param($p) $i = Get-Item -LiteralPath $p -Force -ErrorAction Stop; " +
@@ -38,7 +38,14 @@ function command(file) {
 export async function openDefault(file) {
   const { path, why } = await check(file).catch((e) => ({ why: String(e?.message ?? e) }));
   if (why) return why;
-  const [cmd, args] = command(path);
+  let cmdArgs = command(path);
+  // WSL: the file is the distro's; Windows opens it by its \\wsl.localhost\... path.
+  if (window().platform === "windows" && !windowsHost()) {
+    const w = await exec("wslpath", ["-w", path]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+    if (w.code !== 0) return w.stderr?.trim() || "wslpath failed";
+    cmdArgs = ["powershell.exe", ["-NoProfile", "-Command", `Start-Process -LiteralPath ${psLiteral(w.stdout.trim())}`]];
+  }
+  const [cmd, args] = cmdArgs;
   try {
     const r = await exec(cmd, args);
     return r.code === 0 ? null : (r.stderr.trim() || `${cmd} exited with ${r.code}`);

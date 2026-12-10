@@ -1,7 +1,11 @@
 // The Markdown files around the focused pane: its git repo's (tracked and untracked, not
 // ignored), else up to four levels of its folder, skipping hidden folders, node_modules and
 // a home's Library.
-import { spaces, panes, focused, exec, window } from "herdr";
+import { spaces, panes, focused, exec, window, settings } from "herdr";
+
+// Local commands run on Windows itself only without WSL: with settings().wsl, the window is on
+// Windows but exec, files and paths are the distro's (Linux).
+export const windowsHost = () => window().platform === "windows" && !settings().wsl;
 
 export const MARKDOWN = /\.(md|mdx|markdown)$/i;
 
@@ -39,7 +43,7 @@ export async function markdownFiles(cwd, on) {
     return { root, files: [...new Set(r.stdout.split("\0").filter(Boolean))].sort(byFolder) };
   }
   let files;
-  if (!on && window().platform === "windows") {
+  if (!on && windowsHost()) {
     // Relative paths from PowerShell itself: its FullName may differ from cwd in case.
     const r = await exec("powershell", ["-NoProfile", "-Command",
       "& { param($p) $r = (Get-Item -LiteralPath $p -ErrorAction Stop).FullName.TrimEnd('\\', '/'); " +
