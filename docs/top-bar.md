@@ -32,6 +32,17 @@ herdr-app do layout.clone '{"name":"main","as":"main-markdown"}'
 
 `layout.clone` switches the window to the clone.
 
+**Which tab bar?** Look at the node with `"id": "tabs"` in the layout you cloned. Since Herdr
+0.1.21, `main` uses `sheet-tabs` there, not `tabs`. Clone the one it names, and give the clone a
+matching name:
+
+```sh
+herdr-app do mod.clone '{"name":"sheet-tabs","as":"sheet-tabs-markdown"}'
+```
+
+With `sheet-tabs`, follow the steps below in `mods/sheet-tabs-markdown/main.js` and set the
+layout's `tabs` node to `"sheet-tabs-markdown"`; where `sheet-tabs` differs, the step says so.
+
 ## 2. Add the button: `mods/tabs-markdown/main.js`
 
 Two edits. In Herdr 0.1.10 the lines read as below; in another version, find the same two places
@@ -56,9 +67,33 @@ Then add the button right after the Changes one:
       .child(panelButton("markdown", "Markdown", "mods/markdown-browser/markdown.svg"))
 ```
 
+**With `sheet-tabs`**, the enabled panels change the same way. The button goes just left of
+Files, and shows only when the bar has room for icons:
+
+```js
+        .when(panelIcons && enabled.includes("markdown"), el => el.child(panelButton("markdown", "Markdown", "mods/markdown-browser/markdown.svg")))
+        .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
+```
+
+`sheet-tabs` also measures its buttons to decide when to drop their labels or icons, so count
+Markdown in too:
+
+```js
+// before
+const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
+const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes").length * 32;
+// after
+const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + (enabled.includes("markdown") ? 98 : 0);
+const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes" || panel === "markdown").length * 32;
+```
+
+Its buttons already open, switch and close the panel through `choosePanel`, so the button needs
+nothing more.
+
 ## 3. Add the panel: `layouts/main-markdown.json`
 
-- The node with `"id": "tabs"`: set its `content.mod` to `"tabs-markdown"`.
+- The node with `"id": "tabs"`: set its `content.mod` to `"tabs-markdown"` (or
+  `"sheet-tabs-markdown"`).
 - The stack with `"id": "panel-body"` (it holds `files` and `changes`): append a third child:
 
   ```json
@@ -110,7 +145,7 @@ key the person already uses, and avoid plain ctrl+letters: terminal programs use
 ## 5. Check
 
 ```sh
-herdr-app check ~/.config/herdr-app/mods/tabs-markdown
+herdr-app check ~/.config/herdr-app/mods/tabs-markdown   # or sheet-tabs-markdown
 herdr-app check ~/.config/herdr-app/mods/markdown-browser
 herdr-app status          # "errors": [] and "layout": "main-markdown"
 ```
