@@ -379,7 +379,7 @@ export default class MarkdownBrowser extends View {
       .child(div().id("mb-quote").h(28).px(10).flex().items_center().rounded(6).truncate().cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => cx.spawn((cx) => this.addToContext(cx)))
-        .child("Adicionar ao contexto"));
+        .child("Add to context"));
   }
 
   async addToContext(cx) {
