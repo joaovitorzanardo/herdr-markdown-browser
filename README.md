@@ -51,7 +51,7 @@ folders come first, then its files, each sorted by name, and every level is inde
 ### Add to context
 
 Select text in a preview pane and an **Add to context** button appears below the selection.
-Clicking it puts the passage, as a Markdown quote headed by its file's path, in an agent's
+Clicking it puts the passage, as a Markdown quote headed by "About this passage from `<file>`:", in an agent's
 input without sending it, so you can add your question before pressing Enter.
 
 - The agent is the one in the preview's tab, else the one in its space. If there are several,

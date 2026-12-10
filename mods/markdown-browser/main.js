@@ -73,7 +73,7 @@ function targetAgent(tab) {
 
 // A selection as a quote, with the file it came from, for the agent's input.
 function quoted(text, file) {
-  return `Sobre este trecho de \`${file}\`:\n${text.split(/\r?\n/).map((l) => `> ${l}`).join("\n")}\n\n`;
+  return `About this passage from \`${file}\`:\n${text.split(/\r?\n/).map((l) => `> ${l}`).join("\n")}\n\n`;
 }
 // The home folder, or one that holds it ("/", "/Users", "C:\").
 function aboveHome(root) {
@@ -385,7 +385,7 @@ export default class MarkdownBrowser extends View {
   async addToContext(cx) {
     const agent = targetAgent(this.quoteTab);
     if (!agent) {
-      notify({ title: "Nenhum agente", body: "Não há agente nesta aba nem neste espaço.", level: "warning" });
+      notify({ title: "No agent", body: "There is no agent in this tab or space.", level: "warning" });
       return closeOverlay(this.overlay);
     }
     const before = cx.read_from_clipboard();
@@ -393,7 +393,7 @@ export default class MarkdownBrowser extends View {
     run("agent.focus", { terminal: agent.address });
     for (let i = 0; i < 40 && focused()?.pane !== agent.pane; i++) await cx.sleep(25);
     if (focused()?.pane !== agent.pane) {
-      notify({ title: "Não consegui focar o agente", body: "O trecho ficou no clipboard: cole com Ctrl+V.", level: "warning" });
+      notify({ title: "Couldn't focus the agent", body: "The passage is on the clipboard: paste it with Ctrl+V.", level: "warning" });
       return closeOverlay(this.overlay);
     }
     run("terminal.paste");
